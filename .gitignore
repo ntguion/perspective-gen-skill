@@ -1,0 +1,47 @@
+# Agent Council Skill - Git Ignore
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Sessions (user-generated data)
+sessions/*/
+
+# Config (contains actual limits, should be user-specific)
+config/limits.yaml
+
+# Credentials (should NEVER be in repo)
+credentials.yaml
+.env
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Packaged skill (auto-generated)
+*.skill
