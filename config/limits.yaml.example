@@ -1,0 +1,26 @@
+# Agent Council Spend Limits
+# This file will be created by install.py
+
+spend_limit:
+  enabled: true
+  max_per_session: 2.00        # Maximum cost per single council session
+  max_total: 50.00             # Lifetime budget cap
+  current_total: 0.00          # Auto-updated after each session
+  sessions_run: 0              # Auto-incremented after each session
+  last_reset: "2026-01-05"     # Date of last budget reset
+
+rules:
+  - "NEVER bypass spend limits"
+  - "ALWAYS check limits before running"
+  - "FAIL immediately if limit would be exceeded"
+
+# To reset your budget:
+# 1. Edit current_total to 0.00
+# 2. Update last_reset to today's date
+#
+# To increase budget:
+# 1. Increase max_total or max_per_session
+# 2. Save this file
+#
+# To disable limits (not recommended):
+# 1. Set enabled to false
