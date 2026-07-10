@@ -1,20 +1,15 @@
-"""Agent builder module - creates configured agents"""
-
-import subprocess
-from typing import Optional
+"""Create OpenAI Agents SDK agents from validated local configuration."""
 
 try:
     from agents import (
         Agent,
-        CodeInterpreterTool,
-        FileSearchTool,
         ModelSettings,
         Runner,
-        ShellTool,
         WebSearchTool,
         set_default_openai_key,
         set_tracing_disabled,
     )
+
     AGENTS_AVAILABLE = True
 except ImportError:
     AGENTS_AVAILABLE = False
@@ -35,9 +30,7 @@ class AgentBuilder:
             return
 
         if not AGENTS_AVAILABLE:
-            raise ImportError(
-                "agents package not found. Install with: pip install openai-agents"
-            )
+            raise ImportError("agents package not found. Install with: pip install openai-agents")
 
         if not api_key:
             raise ValueError("OpenAI API key is required")
@@ -54,29 +47,10 @@ class AgentBuilder:
         if not cls._initialized:
             raise RuntimeError("AgentBuilder not initialized. Call initialize() first.")
 
-        def default_shell_executor(command: str) -> str:
-            """Simple shell executor used by ShellTool"""
-            completed = subprocess.run(
-                command,
-                shell=True,
-                capture_output=True,
-                text=True,
-            )
-            output = completed.stdout or ""
-            if completed.stderr:
-                output += f"\nSTDERR:\n{completed.stderr}"
-            return output.strip()
-
         # Build tools list
         tools = []
         if config.enable_web_search:
             tools.append(WebSearchTool())
-        if config.enable_file_search:
-            tools.append(FileSearchTool(vector_store_ids=config.file_search_vector_store_ids))
-        if config.enable_shell:
-            tools.append(ShellTool(executor=default_shell_executor))
-        if config.enable_code_interpreter:
-            tools.append(CodeInterpreterTool(tool_config={}))
         tools.extend(config.custom_tools)
 
         # Create model settings
@@ -101,7 +75,7 @@ class AgentBuilder:
             model=config.model,
             instructions=config.instructions,
             tools=tools,
-            model_settings=model_settings
+            model_settings=model_settings,
         )
 
         return agent

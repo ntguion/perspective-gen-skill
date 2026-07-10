@@ -2,9 +2,9 @@
 Credentials management - loads API key from secure location
 """
 
-import os
-import yaml
 from pathlib import Path
+
+import yaml
 
 
 def load_credentials() -> dict:
@@ -24,20 +24,27 @@ def load_credentials() -> dict:
         )
 
     try:
-        with open(creds_path, 'r') as f:
+        with open(creds_path, encoding="utf-8") as f:
             creds = yaml.safe_load(f)
 
-        api_key = creds.get('openai', {}).get('api_key')
+        if not isinstance(creds, dict):
+            raise ValueError("Credentials file must contain a YAML mapping")
+
+        openai_config = creds.get("openai", {})
+        if not isinstance(openai_config, dict):
+            raise ValueError("The 'openai' credentials entry must be a YAML mapping")
+
+        api_key = openai_config.get("api_key")
         if not api_key:
             raise ValueError("OpenAI API key not found in credentials file")
 
         return {
-            'openai_api_key': api_key,
-            'organization_id': creds.get('openai', {}).get('organization_id')
+            "openai_api_key": api_key,
+            "organization_id": openai_config.get("organization_id"),
         }
 
-    except Exception as e:
-        raise RuntimeError(f"Failed to load credentials: {e}")
+    except Exception as exc:
+        raise RuntimeError(f"Failed to load credentials: {exc}") from exc
 
 
 def validate_api_key(api_key: str) -> bool:
@@ -46,6 +53,7 @@ def validate_api_key(api_key: str) -> bool:
     """
     try:
         import openai
+
         client = openai.OpenAI(api_key=api_key)
         # Quick test call
         client.models.list()

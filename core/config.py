@@ -1,19 +1,23 @@
 """Agent configuration module"""
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 
 
-class ReasoningEffort(str, Enum):
-    """Reasoning effort levels for GPT-5.1"""
+class ReasoningEffort(StrEnum):
+    """Reasoning effort levels supported by GPT-5.6."""
+
     NONE = "none"
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+    XHIGH = "xhigh"
+    MAX = "max"
 
 
-class Verbosity(str, Enum):
+class Verbosity(StrEnum):
     """Response verbosity levels"""
+
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
@@ -24,15 +28,11 @@ class AgentConfig:
     """Configuration for creating an agent"""
 
     name: str
-    model: str = "gpt-5.1"
+    model: str = "gpt-5.6-sol"
     instructions: str = "You are a helpful AI assistant."
 
     # Tools
     enable_web_search: bool = False
-    enable_file_search: bool = False
-    file_search_vector_store_ids: list[str] = field(default_factory=list)
-    enable_shell: bool = False
-    enable_code_interpreter: bool = False
     custom_tools: list = field(default_factory=list)
 
     # Model settings
