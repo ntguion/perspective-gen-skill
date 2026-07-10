@@ -4,18 +4,16 @@ Main Agent Council execution module - handles the full 5-step pipeline
 
 import asyncio
 import json
-from typing import Any, Dict, List, Optional
-from pathlib import Path
 
 from .agent_builder import AgentBuilder
 from .config import AgentConfig, ReasoningEffort, Verbosity
-from .cost_tracking import calculate_cost
+from .cost_tracking import DEFAULT_MODEL, calculate_cost
 
 
 class AgentCouncil:
     """Orchestrates the full Agent Council workflow"""
 
-    def __init__(self, api_key: str, model: str = "gpt-5.1"):
+    def __init__(self, api_key: str, model: str = DEFAULT_MODEL):
         """Initialize with API key and model selection"""
         AgentBuilder.initialize(api_key)
         self.runner = AgentBuilder.create_runner()
@@ -33,26 +31,30 @@ class AgentCouncil:
             result = await self.runner.run(agent, prompt, max_turns=10)
 
             # Extract response
-            if hasattr(result, 'output') and result.output:
+            if hasattr(result, "output") and result.output:
                 response = result.output
-            elif hasattr(result, 'final_output'):
+            elif hasattr(result, "final_output"):
                 response = result.final_output
             else:
                 response = str(result)
 
             # Extract token usage
             usage = {}
-            if hasattr(result, 'context_wrapper') and hasattr(result.context_wrapper, 'usage'):
+            if hasattr(result, "context_wrapper") and hasattr(result.context_wrapper, "usage"):
                 u = result.context_wrapper.usage
                 usage = {
-                    "input_tokens": getattr(u, 'input_tokens', 0) or 0,
-                    "output_tokens": getattr(u, 'output_tokens', 0) or 0,
+                    "input_tokens": getattr(u, "input_tokens", 0) or 0,
+                    "output_tokens": getattr(u, "output_tokens", 0) or 0,
                 }
-            elif hasattr(result, 'usage'):
+            elif hasattr(result, "usage"):
                 u = result.usage
                 usage = {
-                    "input_tokens": getattr(u, 'input_tokens', 0) or getattr(u, 'prompt_tokens', 0) or 0,
-                    "output_tokens": getattr(u, 'output_tokens', 0) or getattr(u, 'completion_tokens', 0) or 0,
+                    "input_tokens": (
+                        getattr(u, "input_tokens", 0) or getattr(u, "prompt_tokens", 0) or 0
+                    ),
+                    "output_tokens": (
+                        getattr(u, "output_tokens", 0) or getattr(u, "completion_tokens", 0) or 0
+                    ),
                 }
 
             # Extract tools used
@@ -65,28 +67,18 @@ class AgentCouncil:
 
             return response, usage, tools
 
-        except Exception as e:
-            raise RuntimeError(f"Agent execution failed: {e}")
+        except Exception as exc:
+            raise RuntimeError(f"Agent execution failed: {exc}") from exc
 
-    async def build_council(self, question: str, context_files: Optional[List[str]] = None) -> dict:
+    async def build_council(self, question: str, context: str = "") -> dict:
         """
         Step 1: Build council of agents
 
         Returns council configuration dict
         """
-        # Prepare context if files provided
-        context_str = ""
-        if context_files:
-            context_str = "\n\n=== SUPPORTING CONTEXT ===\n"
-            for file_path in context_files:
-                try:
-                    content = Path(file_path).read_text()
-                    context_str += f"\n--- File: {file_path} ---\n{content[:5000]}\n"  # Limit per file
-                except Exception as e:
-                    print(f"⚠️  Could not read {file_path}: {e}")
-
         system_instructions = """
-You are the Council Builder. Analyze the user's problem and design a council of specialized AI agents.
+You are the Council Builder. Analyze the user's problem and design a council of
+specialized AI agents.
 
 OUTPUT: Return ONLY valid JSON (no markdown):
 {
@@ -112,7 +104,7 @@ GUIDELINES:
         full_prompt = f"""
 USER QUESTION: {question}
 
-{context_str}
+{context}
 
 Design the perfect Agent Council. Return strictly JSON.
 """
@@ -123,7 +115,7 @@ Design the perfect Agent Council. Return strictly JSON.
             model=self.model,
             instructions=system_instructions,
             reasoning_effort=ReasoningEffort.HIGH,
-            verbosity=Verbosity.LOW
+            verbosity=Verbosity.LOW,
         )
 
         agent = AgentBuilder.create(config)
@@ -136,7 +128,8 @@ Design the perfect Agent Council. Return strictly JSON.
                 # Track cost
                 cost = calculate_cost(
                     usage.get("input_tokens", 0),
-                    usage.get("output_tokens", 0)
+                    usage.get("output_tokens", 0),
+                    self.model,
                 )
                 self.total_cost += cost
 
@@ -150,17 +143,25 @@ Design the perfect Agent Council. Return strictly JSON.
                     cleaned = cleaned[:-3]
 
                 council = json.loads(cleaned.strip())
+                agents = council.get("agents")
+                if not isinstance(agents, list) or not 3 <= len(agents) <= 5:
+                    raise ValueError("Council must contain between 3 and 5 agents")
                 return council
 
-            except json.JSONDecodeError as e:
+            except (json.JSONDecodeError, ValueError) as exc:
                 if attempt == 0:
                     full_prompt += "\n\nPREVIOUS ATTEMPT FAILED. RETURN ONLY RAW VALID JSON."
                 else:
-                    raise RuntimeError(f"Failed to parse council JSON: {e}")
+                    raise RuntimeError(f"Failed to validate council JSON: {exc}") from exc
 
         raise RuntimeError("Failed to build council after retries")
 
-    async def execute_council(self, council: dict, question: str) -> List[dict]:
+    async def execute_council(
+        self,
+        council: dict,
+        question: str,
+        context: str = "",
+    ) -> list[dict]:
         """
         Step 2: Execute all agents in parallel
 
@@ -192,6 +193,8 @@ YOUR PERSONA: {persona}
                 "low": ReasoningEffort.LOW,
                 "medium": ReasoningEffort.MEDIUM,
                 "high": ReasoningEffort.HIGH,
+                "xhigh": ReasoningEffort.XHIGH,
+                "max": ReasoningEffort.MAX,
             }
             effort = effort_map.get(effort_str.lower(), ReasoningEffort.MEDIUM)
 
@@ -207,12 +210,14 @@ YOUR PERSONA: {persona}
             agent = AgentBuilder.create(config)
 
             # Run
-            response, usage, tools = await self.run_agent(agent, question)
+            prompt = question if not context else f"{question}\n\n{context}"
+            response, usage, tools = await self.run_agent(agent, prompt)
 
             # Track cost
             cost = calculate_cost(
                 usage.get("input_tokens", 0),
-                usage.get("output_tokens", 0)
+                usage.get("output_tokens", 0),
+                self.model,
             )
             self.total_cost += cost
 
@@ -228,14 +233,13 @@ YOUR PERSONA: {persona}
 
         # Execute all agents in parallel
         tasks = [
-            run_single_agent(agent_cfg, idx)
-            for idx, agent_cfg in enumerate(agents_config, start=1)
+            run_single_agent(agent_cfg, idx) for idx, agent_cfg in enumerate(agents_config, start=1)
         ]
 
         results = await asyncio.gather(*tasks)
         return results
 
-    async def peer_review(self, council: dict, question: str, responses: List[dict]) -> List[dict]:
+    async def peer_review(self, council: dict, question: str, responses: list[dict]) -> list[dict]:
         """
         Step 3: Each agent reviews others' responses
 
@@ -243,7 +247,7 @@ YOUR PERSONA: {persona}
         """
         agents_config = council.get("agents", [])
 
-        async def review_others(reviewer_config: dict, other_responses: List[dict]) -> dict:
+        async def review_others(reviewer_config: dict, other_responses: list[dict]) -> dict:
             """One agent reviews all others"""
             reviewer_name = reviewer_config.get("name", "Unknown")
             persona = reviewer_config.get("persona", "")
@@ -287,6 +291,8 @@ OUTPUT: Return ONLY valid JSON:
                 "low": ReasoningEffort.LOW,
                 "medium": ReasoningEffort.MEDIUM,
                 "high": ReasoningEffort.HIGH,
+                "xhigh": ReasoningEffort.XHIGH,
+                "max": ReasoningEffort.MAX,
             }
             effort = effort_map.get(effort_str.lower(), ReasoningEffort.MEDIUM)
 
@@ -306,7 +312,8 @@ OUTPUT: Return ONLY valid JSON:
             # Track cost
             cost = calculate_cost(
                 usage.get("input_tokens", 0),
-                usage.get("output_tokens", 0)
+                usage.get("output_tokens", 0),
+                self.model,
             )
             self.total_cost += cost
 
@@ -321,7 +328,7 @@ OUTPUT: Return ONLY valid JSON:
                     cleaned = cleaned[:-3]
 
                 parsed_review = json.loads(cleaned.strip())
-            except:
+            except json.JSONDecodeError:
                 parsed_review = None
 
             return {
@@ -333,15 +340,17 @@ OUTPUT: Return ONLY valid JSON:
             }
 
         # Each agent reviews all others
-        review_tasks = [
-            review_others(agent_cfg, responses)
-            for agent_cfg in agents_config
-        ]
+        review_tasks = []
+        for proposal_id, agent_config in enumerate(agents_config, start=1):
+            other_responses = [
+                response for response in responses if response.get("proposal_id") != proposal_id
+            ]
+            review_tasks.append(review_others(agent_config, other_responses))
 
         reviews = await asyncio.gather(*review_tasks)
         return reviews
 
-    async def synthesize(self, question: str, responses: List[dict], reviews: List[dict]) -> dict:
+    async def synthesize(self, question: str, responses: list[dict], reviews: list[dict]) -> dict:
         """
         Step 4: Chairman synthesizes final verdict
 
@@ -402,7 +411,8 @@ Formulate the final answer based on proposals and peer critiques.
         # Track cost
         cost = calculate_cost(
             usage.get("input_tokens", 0),
-            usage.get("output_tokens", 0)
+            usage.get("output_tokens", 0),
+            self.model,
         )
         self.total_cost += cost
 

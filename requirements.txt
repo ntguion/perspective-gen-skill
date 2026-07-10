@@ -1,0 +1,5 @@
+openai-agents>=0.18.1,<0.19
+pydantic>=2.13,<3
+PyYAML>=6.0.3,<7
+rich>=15,<16
+tiktoken>=0.13,<1

@@ -10,6 +10,8 @@ __pycache__/
 dist/
 build/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .coverage
 htmlcov/
 *.egg
@@ -34,7 +36,8 @@ config/limits.yaml
 
 # Credentials (should NEVER be in repo)
 credentials.yaml
-.env
+.env*
+!.env.example
 
 # OS
 .DS_Store

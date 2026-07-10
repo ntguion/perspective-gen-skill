@@ -1,287 +1,309 @@
 #!/usr/bin/env python3
-"""
-Agent Council Session Runner (CLI-only)
-Claude calls this to execute a full council deliberation
-"""
+"""Run a bounded Agent Council session from the command line."""
 
-import sys
-import json
+import argparse
 import asyncio
-from pathlib import Path
+import json
+import sys
 from datetime import datetime
+from pathlib import Path
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn
 from rich.table import Table
-from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn
-from rich.live import Live
 
-# Add core to path
-skill_dir = Path(__file__).parent.parent
+skill_dir = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(skill_dir))
 
-from core.credentials import load_credentials
-from core.council import AgentCouncil
-from core.cost_tracking import format_cost
-from scripts.check_spend import update_spend
+from core.context import ContextDocument, format_context, load_context_files  # noqa: E402
+from core.cost_tracking import DEFAULT_MODEL, SUPPORTED_MODELS, format_cost  # noqa: E402
+from core.council import AgentCouncil  # noqa: E402
+from core.credentials import load_credentials  # noqa: E402
+from scripts.check_spend import (  # noqa: E402
+    SpendConfigurationError,
+    check_limits,
+    update_spend,
+)
 
 console = Console()
 
 
 class AgentCouncilSession:
-    """Manages a single Agent Council session"""
+    """Manage one Agent Council run and its local output."""
 
-    def __init__(self, question: str, files: list = None, model: str = "gpt-5.1"):
+    def __init__(
+        self,
+        question: str,
+        files: list[str] | None = None,
+        model: str = DEFAULT_MODEL,
+        *,
+        context_documents: list[ContextDocument] | None = None,
+        output_root: Path | None = None,
+        council: AgentCouncil | None = None,
+    ):
         self.question = question
-        self.files = files or []
         self.model = model
-        self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-        self.session_dir = Path("sessions") / self.session_id
-        self.session_dir.mkdir(parents=True, exist_ok=True)
+        self.context_documents = context_documents or load_context_files(files)
+        self.context = format_context(self.context_documents)
+        self.files = [document.name for document in self.context_documents]
+        self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        if council is None:
+            credentials = load_credentials()
+            council = AgentCouncil(credentials["openai_api_key"], model=model)
+        self.council = council
 
-        # Load credentials and initialize council
-        creds = load_credentials()
-        self.council = AgentCouncil(creds['openai_api_key'], model=model)
+        root = output_root or skill_dir / "sessions"
+        self.session_dir = root / self.session_id
+        self.session_dir.mkdir(parents=True, exist_ok=False)
 
         self.council_config = None
         self.responses = None
         self.reviews = None
         self.synthesis = None
 
-    async def run(self):
-        """Execute full Agent Council workflow"""
+    async def run(self) -> Path:
+        """Execute the full council workflow and return the Markdown result path."""
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Agent Council Session[/bold cyan]\n"
+                f"Session ID: {self.session_id}\n"
+                f"Model: {self.model}\n\n"
+                f"Question: [italic]{self.question}[/italic]",
+                border_style="cyan",
+            )
+        )
 
-        console.print(Panel.fit(
-            f"[bold cyan]Agent Council Session[/bold cyan]\n"
-            f"Session ID: {self.session_id}\n"
-            f"Model: {self.model}\n\n"
-            f"Question: [italic]{self.question}[/italic]",
-            border_style="cyan"
-        ))
+        console.print("\n[bold yellow]Step 1/5:[/bold yellow] Building council of experts...")
+        with console.status(f"[bold green]{self.model} designing council..."):
+            self.council_config = await self.council.build_council(
+                self.question,
+                self.context,
+            )
+        self._display_council()
 
-        try:
-            # Step 1: Build Council
-            console.print("\n[bold yellow]Step 1/5:[/bold yellow] Building council of experts...")
-            with console.status(f"[bold green]{self.model} designing council..."):
-                self.council_config = await self.council.build_council(self.question, self.files)
+        console.print("\n[bold yellow]Step 2/5:[/bold yellow] Executing agents in parallel...")
+        self.responses = await self._execute_with_progress()
 
-            self._display_council()
+        console.print("\n[bold yellow]Step 3/5:[/bold yellow] Running peer reviews...")
+        with console.status("[bold green]Agents critiquing each other..."):
+            self.reviews = await self.council.peer_review(
+                self.council_config,
+                self.question,
+                self.responses,
+            )
+        console.print(f"[green]✓[/green] Generated {len(self.reviews)} peer reviews")
 
-            # Step 2: Execute Agents
-            console.print("\n[bold yellow]Step 2/5:[/bold yellow] Executing agents in parallel...")
-            self.responses = await self._execute_with_progress()
+        console.print("\n[bold yellow]Step 4/5:[/bold yellow] Synthesizing final response...")
+        with console.status("[bold green]Synthesizing..."):
+            self.synthesis = await self.council.synthesize(
+                self.question,
+                self.responses,
+                self.reviews,
+            )
+        console.print("[green]✓[/green] Final synthesis complete")
 
-            # Step 3: Peer Review
-            console.print("\n[bold yellow]Step 3/5:[/bold yellow] Running peer reviews...")
-            with console.status("[bold green]Agents critiquing each other..."):
-                self.reviews = await self.council.peer_review(
-                    self.council_config,
-                    self.question,
-                    self.responses
-                )
-            console.print(f"[green]✓[/green] Generated {len(self.reviews)} peer reviews")
+        console.print("\n[bold yellow]Step 5/5:[/bold yellow] Saving results...")
+        output_file = self._save_results()
+        console.print("\n" + "=" * 70)
+        console.print("[bold green]Session Complete[/bold green]")
+        total_cost = format_cost(self.council.total_cost)
+        console.print(f"Total estimated token cost: [bold]{total_cost}[/bold]")
+        console.print(f"Results: [bold]{output_file}[/bold]")
+        console.print("=" * 70 + "\n")
+        return output_file
 
-            # Step 4: Chairman Synthesis
-            console.print("\n[bold yellow]Step 4/5:[/bold yellow] Chairman synthesizing final verdict...")
-            with console.status("[bold green]Synthesizing..."):
-                self.synthesis = await self.council.synthesize(
-                    self.question,
-                    self.responses,
-                    self.reviews
-                )
-            console.print("[green]✓[/green] Final synthesis complete")
-
-            # Step 5: Save Results
-            console.print("\n[bold yellow]Step 5/5:[/bold yellow] Saving results...")
-            output_file = self._save_results()
-
-            # Summary
-            console.print("\n" + "=" * 70)
-            console.print(f"[bold green]✅ Session Complete![/bold green]")
-            console.print(f"💰 Total Cost: [bold]{format_cost(self.council.total_cost)}[/bold]")
-            console.print(f"📄 Results: [bold]{output_file}[/bold]")
-            console.print("=" * 70 + "\n")
-
-            return output_file
-
-        except Exception as e:
-            console.print(f"\n[bold red]❌ Error:[/bold red] {e}")
-            raise
-
-    def _display_council(self):
-        """Display proposed council in a table"""
+    def _display_council(self) -> None:
+        """Display proposed council members without exposing credentials or paths."""
         agents = self.council_config.get("agents", [])
-
         table = Table(title="Proposed Council", show_header=True, header_style="bold magenta")
         table.add_column("#", style="cyan", width=3)
         table.add_column("Agent", style="green", width=20)
         table.add_column("Persona", style="yellow")
         table.add_column("Tools", style="blue", width=10)
 
-        for idx, agent in enumerate(agents, 1):
-            tools = "🌐 Web" if agent.get("enable_web_search") else "-"
-            persona_short = agent.get("persona", "")[:80] + "..." if len(agent.get("persona", "")) > 80 else agent.get("persona", "")
-
-            table.add_row(
-                str(idx),
-                agent.get("name", "Unknown"),
-                persona_short,
-                tools
-            )
+        for index, agent in enumerate(agents, 1):
+            tools = "Web" if agent.get("enable_web_search") else "-"
+            persona = agent.get("persona", "")
+            persona_short = f"{persona[:80]}..." if len(persona) > 80 else persona
+            table.add_row(str(index), agent.get("name", "Unknown"), persona_short, tools)
 
         console.print(table)
-
         strategy = self.council_config.get("strategy_summary", "")
         if strategy:
             console.print(f"\n[italic]Strategy:[/italic] {strategy}")
 
-    async def _execute_with_progress(self):
-        """Execute agents with progress bars"""
+    async def _execute_with_progress(self) -> list[dict]:
+        """Execute specialist agents while presenting aggregate progress."""
         agents = self.council_config.get("agents", [])
-
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
             BarColumn(),
-            console=console
+            console=console,
         ) as progress:
-
-            # Create tasks for each agent
-            agent_tasks = {}
-            for agent in agents:
-                name = agent.get("name", "Unknown")
-                task_id = progress.add_task(f"[cyan]{name}", total=100)
-                agent_tasks[name] = task_id
-
-            # Execute (this happens in parallel internally)
-            responses = await self.council.execute_council(self.council_config, self.question)
-
-            # Update all to complete
-            for task_id in agent_tasks.values():
-                progress.update(task_id, completed=100, description="[green]✓ Complete")
-
+            task_ids = [
+                progress.add_task(f"[cyan]{agent.get('name', 'Unknown')}", total=100)
+                for agent in agents
+            ]
+            responses = await self.council.execute_council(
+                self.council_config,
+                self.question,
+                self.context,
+            )
+            for task_id in task_ids:
+                progress.update(task_id, completed=100, description="[green]Complete")
         return responses
 
-    def _save_results(self):
-        """Save all results to markdown and JSON"""
+    def _save_results(self) -> Path:
+        """Save local Markdown and JSON results with sanitized source filenames."""
+        markdown_file = self.session_dir / "results.md"
+        with markdown_file.open("w", encoding="utf-8") as output:
+            output.write(f"# Agent Council Session: {self.session_id}\n\n")
+            output.write(f"**Question:** {self.question}\n\n")
+            output.write(f"**Date:** {datetime.now().isoformat()}\n\n")
+            output.write(f"**Model:** {self.model}\n\n")
+            output.write(f"**Estimated token cost:** {format_cost(self.council.total_cost)}\n\n")
+            if self.files:
+                output.write(f"**Context files:** {', '.join(self.files)}\n\n")
+            output.write("---\n\n## Council Members\n\n")
 
-        # Save markdown (for Claude to read)
-        md_file = self.session_dir / "results.md"
-        with open(md_file, 'w') as f:
-            f.write(f"# Agent Council Session: {self.session_id}\n\n")
-            f.write(f"**Question:** {self.question}\n\n")
-            f.write(f"**Date:** {datetime.now().isoformat()}\n\n")
-            f.write(f"**Total Cost:** {format_cost(self.council.total_cost)}\n\n")
-            f.write(f"---\n\n")
-
-            # Council
-            f.write(f"## Council Members\n\n")
             agents = self.council_config.get("agents", [])
             for agent in agents:
-                f.write(f"### {agent.get('name', 'Unknown')}\n")
-                f.write(f"**Persona:** {agent.get('persona', '')}\n")
-                f.write(f"**Tools:** {'Web Search' if agent.get('enable_web_search') else 'None'}\n")
-                f.write(f"**Reasoning:** {agent.get('reasoning_effort', 'medium')}\n\n")
+                output.write(f"### {agent.get('name', 'Unknown')}\n")
+                output.write(f"**Persona:** {agent.get('persona', '')}\n")
+                tools = "Web Search" if agent.get("enable_web_search") else "None"
+                output.write(f"**Tools:** {tools}\n")
+                output.write(f"**Reasoning:** {agent.get('reasoning_effort', 'medium')}\n\n")
 
-            # Strategy
             strategy = self.council_config.get("strategy_summary", "")
             if strategy:
-                f.write(f"**Council Strategy:** {strategy}\n\n")
+                output.write(f"**Council Strategy:** {strategy}\n\n")
 
-            f.write(f"---\n\n")
+            output.write("---\n\n## Agent Responses\n\n")
+            for response in self.responses:
+                output.write(f"### {response['agent_name']}\n\n{response['response']}\n\n")
+                if response.get("tools_used"):
+                    output.write(f"*Tools used: {', '.join(response['tools_used'])}*\n\n")
+                output.write("---\n\n")
 
-            # Responses
-            f.write(f"## Agent Responses\n\n")
-            for resp in self.responses:
-                f.write(f"### {resp['agent_name']}\n\n")
-                f.write(f"{resp['response']}\n\n")
-                if resp.get('tools_used'):
-                    f.write(f"*Tools used: {', '.join(resp['tools_used'])}*\n\n")
-                f.write(f"---\n\n")
-
-            # Reviews
-            f.write(f"## Peer Reviews\n\n")
+            output.write("## Peer Reviews\n\n")
             for review in self.reviews:
-                f.write(f"### Review by {review['reviewer_name']}\n\n")
+                output.write(f"### Review by {review['reviewer_name']}\n\n")
                 parsed = review.get("parsed")
                 if parsed:
-                    f.write(f"**Overall TLDR:** {parsed.get('overall_tldr', 'N/A')}\n\n")
+                    output.write(f"**Overall TLDR:** {parsed.get('overall_tldr', 'N/A')}\n\n")
                     for critique in parsed.get("per_proposal", []):
-                        f.write(f"#### Proposal #{critique.get('proposal_id')}\n")
-                        f.write(f"- **Score:** {critique.get('score')}/5\n")
-                        f.write(f"- **Strengths:** {critique.get('strengths', 'N/A')}\n")
-                        f.write(f"- **Weaknesses:** {critique.get('weaknesses', 'N/A')}\n")
-                        f.write(f"- **Gaps/Risks:** {critique.get('gaps_risks', 'N/A')}\n\n")
+                        output.write(f"#### Proposal #{critique.get('proposal_id')}\n")
+                        output.write(f"- **Score:** {critique.get('score')}/5\n")
+                        output.write(f"- **Strengths:** {critique.get('strengths', 'N/A')}\n")
+                        output.write(f"- **Weaknesses:** {critique.get('weaknesses', 'N/A')}\n")
+                        output.write(f"- **Gaps/Risks:** {critique.get('gaps_risks', 'N/A')}\n\n")
                     if parsed.get("overall_ranking"):
-                        f.write(f"**Ranking (best to worst):** {', '.join(map(str, parsed['overall_ranking']))}\n\n")
+                        ranking = ", ".join(map(str, parsed["overall_ranking"]))
+                        output.write(f"**Ranking (best to worst):** {ranking}\n\n")
                 else:
-                    f.write(f"{review.get('raw_response', 'N/A')}\n\n")
-                f.write(f"---\n\n")
+                    output.write(f"{review.get('raw_response', 'N/A')}\n\n")
+                output.write("---\n\n")
 
-            # Synthesis
-            f.write(f"## Final Synthesis (Chairman)\n\n")
-            f.write(f"{self.synthesis['verdict']}\n\n")
+            output.write("## Final Synthesis\n\n")
+            output.write(f"{self.synthesis['verdict']}\n\n")
+            output.write("---\n\n## Session Metadata\n\n")
+            output.write(f"- **Session ID:** {self.session_id}\n")
+            output.write(f"- **Model:** {self.model}\n")
+            output.write(f"- **Estimated token cost:** {format_cost(self.council.total_cost)}\n")
+            output.write(f"- **Council Size:** {len(agents)} agents\n")
+            output.write(f"- **Peer Reviews:** {len(self.reviews)}\n")
+            output.write(f"- **Timestamp:** {datetime.now().isoformat()}\n")
 
-            f.write(f"---\n\n")
-
-            # Metadata
-            f.write(f"## Session Metadata\n\n")
-            f.write(f"- **Session ID:** {self.session_id}\n")
-            f.write(f"- **Total Cost:** {format_cost(self.council.total_cost)}\n")
-            f.write(f"- **Council Size:** {len(agents)} agents\n")
-            f.write(f"- **Peer Reviews:** {len(self.reviews)}\n")
-            f.write(f"- **Timestamp:** {datetime.now().isoformat()}\n")
-
-        # Save JSON (structured data)
         json_file = self.session_dir / "full_transcript.json"
-        with open(json_file, 'w') as f:
-            json.dump({
-                "session_id": self.session_id,
-                "question": self.question,
-                "files": self.files,
-                "council": self.council_config,
-                "responses": self.responses,
-                "reviews": self.reviews,
-                "synthesis": self.synthesis,
-                "total_cost": self.council.total_cost,
-                "timestamp": datetime.now().isoformat()
-            }, f, indent=2)
-
-        # Save cost breakdown
-        cost_file = self.session_dir / "cost_breakdown.txt"
-        with open(cost_file, 'w') as f:
-            f.write(f"Agent Council Session Cost Breakdown\n")
-            f.write(f"=====================================\n\n")
-            f.write(f"Session ID: {self.session_id}\n")
-            f.write(f"Total Cost: {format_cost(self.council.total_cost)}\n\n")
-            f.write(f"Breakdown:\n")
-            f.write(f"  - Council Building: ~${self.council.total_cost * 0.1:.4f}\n")
-            f.write(f"  - Agent Execution: ~${self.council.total_cost * 0.5:.4f}\n")
-            f.write(f"  - Peer Reviews: ~${self.council.total_cost * 0.25:.4f}\n")
-            f.write(f"  - Chairman Synthesis: ~${self.council.total_cost * 0.15:.4f}\n")
-
-        return md_file
+        json_file.write_text(
+            json.dumps(
+                {
+                    "session_id": self.session_id,
+                    "question": self.question,
+                    "context_files": self.files,
+                    "model": self.model,
+                    "council": self.council_config,
+                    "responses": self.responses,
+                    "reviews": self.reviews,
+                    "synthesis": self.synthesis,
+                    "estimated_token_cost": self.council.total_cost,
+                    "timestamp": datetime.now().isoformat(),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return markdown_file
 
 
-async def main():
-    import argparse
+def build_parser() -> argparse.ArgumentParser:
+    """Build the session CLI parser."""
     parser = argparse.ArgumentParser(description="Agent Council Session Runner")
-    parser.add_argument("--question", required=True, help="Question for the council")
-    parser.add_argument("--files", nargs="*", help="Context files (PDF, MD, TXT, etc.)")
-    parser.add_argument("--model", default="gpt-5.1", choices=["gpt-5", "gpt-5.1", "gpt-5.2"],
-                        help="GPT model to use (default: gpt-5.1)")
-    args = parser.parse_args()
+    question_group = parser.add_mutually_exclusive_group(required=True)
+    question_group.add_argument("--question", help="Question for the council")
+    question_group.add_argument(
+        "--question-file",
+        type=Path,
+        help="UTF-8 text file containing the question (keeps question text out of shell history)",
+    )
+    parser.add_argument(
+        "--files",
+        nargs="*",
+        help="UTF-8 context files: .txt, .md, .json, .yaml, .yml, or .csv",
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        choices=SUPPORTED_MODELS,
+        help=f"GPT-5.6 family model (default: {DEFAULT_MODEL})",
+    )
+    return parser
 
-    # Create and run session
-    session = AgentCouncilSession(args.question, args.files, args.model)
-    output_file = await session.run()
 
-    # Update spend tracking
-    update_spend(session.council.total_cost)
+def load_question(args: argparse.Namespace) -> str:
+    """Load and validate question text from the selected input surface."""
+    if args.question_file:
+        question = args.question_file.read_text(encoding="utf-8")
+    else:
+        question = args.question
+    question = question.strip()
+    if not question:
+        raise ValueError("Question cannot be empty")
+    return question
 
-    console.print(f"\n📄 Results saved to: [bold]{output_file}[/bold]")
-    console.print(f"💰 Session cost: [bold]{format_cost(session.council.total_cost)}[/bold]\n")
+
+async def async_main() -> int:
+    """Run a checked session and return a process exit code."""
+    args = build_parser().parse_args()
+    try:
+        question = load_question(args)
+        context_documents = load_context_files(args.files)
+        context_chars = sum(len(document.content) for document in context_documents)
+        if not check_limits(question, model=args.model, context_chars=context_chars):
+            return 1
+        session = AgentCouncilSession(
+            question,
+            args.files,
+            args.model,
+            context_documents=context_documents,
+        )
+        await session.run()
+        update_spend(session.council.total_cost)
+    except (OSError, ValueError, SpendConfigurationError) as exc:
+        console.print(f"[bold red]Configuration error:[/bold red] {exc}")
+        return 1
+    except Exception as exc:
+        console.print(f"[bold red]Session failed:[/bold red] {exc}")
+        return 1
+    return 0
+
+
+def main() -> int:
+    """Synchronous CLI entrypoint."""
+    return asyncio.run(async_main())
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(main())
