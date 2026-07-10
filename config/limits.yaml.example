@@ -7,7 +7,7 @@ spend_limit:
   max_total: 50.00             # Lifetime budget cap
   current_total: 0.00          # Auto-updated after each session
   sessions_run: 0              # Auto-incremented after each session
-  last_reset: "2026-01-05"     # Date of last budget reset
+  last_reset: "YYYY-MM-DD"     # Date of last budget reset
 
 rules:
   - "NEVER bypass spend limits"
